@@ -550,6 +550,11 @@ struct SceneAutosaveRevision: Codable, Equatable, Identifiable, Sendable {
     }
 }
 
+private struct SceneAutosaveHistoryEntry {
+    let revision: SceneAutosaveRevision
+    let fingerprint: String
+}
+
 struct SceneAutosaveHistoryTarget: Identifiable, Sendable {
     let sceneID: UUID
     let sceneName: String
@@ -935,6 +940,14 @@ struct SceneLibraryStore: Sendable {
             hasGeneratedEnvironment: generatedEnvironmentEXR != nil
         )
         try revision.validate()
+        let existing = try validatedAutosaveHistory(for: scene.id)
+        let fingerprint = try autosaveHistoryFingerprint(
+            revision, generatedEnvironmentEXR: generatedEnvironmentEXR
+        )
+        if existing.first?.fingerprint == fingerprint {
+            try pruneAutosaveHistory(for: scene.id, validated: existing)
+            return existing[0].revision
+        }
         try thumbnailPNG.write(
             to: directory.appendingPathComponent(revision.thumbnailFileName), options: .atomic
         )
@@ -961,22 +974,51 @@ struct SceneLibraryStore: Sendable {
             }
             throw error
         }
+        try pruneAutosaveHistory(for: scene.id)
         return revision
     }
 
     func autosaves(for sceneID: UUID) throws -> [SceneAutosaveRevision] {
-        let directory = autosaveDirectory(for: sceneID)
+        try validatedAutosaveHistory(for: sceneID).map(\.revision)
+    }
+
+    private func validatedAutosaveHistory(
+        for sceneID: UUID
+    ) throws -> [SceneAutosaveHistoryEntry] {
+        try validatedAutosaveHistory(
+            at: autosaveDirectory(for: sceneID), expectedSceneID: sceneID
+        )
+    }
+
+    private func validatedAutosaveHistory(
+        at directory: URL,
+        expectedSceneID sceneID: UUID
+    ) throws -> [SceneAutosaveHistoryEntry] {
         guard FileManager.default.fileExists(atPath: directory.path) else { return [] }
-        let urls = try FileManager.default.contentsOfDirectory(
-            at: directory, includingPropertiesForKeys: [.isRegularFileKey],
-            options: [.skipsHiddenFiles]
-        ).filter { $0.pathExtension == "json" }
+        let contents = try FileManager.default.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey],
+            options: []
+        )
+        for url in contents {
+            let values = try url.resourceValues(forKeys: [
+                .isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey,
+            ])
+            guard values.isRegularFile == true, values.isDirectory != true,
+                  values.isSymbolicLink != true else {
+                throw SceneLibraryError.invalidDocument(
+                    "La carpeta de recuperación contiene una entrada no admitida."
+                )
+            }
+        }
+        let urls = contents.filter { $0.pathExtension == "json" }
         let revisions = try urls.map { url -> SceneAutosaveRevision in
             let data = try Data(contentsOf: url)
             try validateStrictAutosaveShape(data)
             let revision = try JSONDecoder().decode(SceneAutosaveRevision.self, from: data)
             try revision.validate()
-            guard revision.originalSceneID == sceneID,
+            guard url.lastPathComponent == "\(revision.id.uuidString.lowercased()).json",
+                  revision.originalSceneID == sceneID,
                   FileManager.default.fileExists(
                       atPath: directory.appendingPathComponent(revision.thumbnailFileName).path
                   ),
@@ -986,7 +1028,125 @@ struct SceneLibraryStore: Sendable {
             else { throw SceneLibraryError.invalidDocument("La copia de recuperación está incompleta.") }
             return revision
         }
-        return revisions.sorted { $0.savedAt > $1.savedAt }
+        let expectedFiles = Set(revisions.flatMap { revision in
+            var files = [
+                "\(revision.id.uuidString.lowercased()).json",
+                revision.thumbnailFileName,
+            ]
+            if let generated = revision.generatedEnvironmentFileName { files.append(generated) }
+            return files
+        })
+        guard expectedFiles == Set(contents.map(\.lastPathComponent)) else {
+            throw SceneLibraryError.invalidDocument(
+                "La carpeta de recuperación contiene archivos sin contrato."
+            )
+        }
+        return try revisions.map { revision in
+            let generated = try autosaveGeneratedEnvironmentEXR(revision)
+            return SceneAutosaveHistoryEntry(
+                revision: revision,
+                fingerprint: try autosaveHistoryFingerprint(
+                    revision, generatedEnvironmentEXR: generated
+                )
+            )
+        }.sorted {
+            if $0.revision.savedAt != $1.revision.savedAt {
+                return $0.revision.savedAt > $1.revision.savedAt
+            }
+            return $0.revision.id.uuidString > $1.revision.id.uuidString
+        }
+    }
+
+    private func autosaveHistoryFingerprint(
+        _ revision: SceneAutosaveRevision,
+        generatedEnvironmentEXR: Data?
+    ) throws -> String {
+        let encoded = try JSONEncoder().encode(revision)
+        guard var root = try JSONSerialization.jsonObject(with: encoded) as? [String: Any],
+              var snapshot = root["snapshot"] as? [String: Any] else {
+            throw SceneLibraryError.invalidDocument(
+                "La copia de recuperación no permite calcular su identidad semántica."
+            )
+        }
+        for key in ["id", "savedAt", "thumbnailFileName", "generatedEnvironmentFileName"] {
+            root.removeValue(forKey: key)
+        }
+        for key in ["currentFrame", "viewerZoom", "viewerPanX", "viewerPanY", "viewerIsFitted"] {
+            snapshot.removeValue(forKey: key)
+        }
+        root["snapshot"] = snapshot
+        root["generatedEnvironmentSha256"] = generatedEnvironmentEXR.map {
+            SHA256.hash(data: $0).map { String(format: "%02x", $0) }.joined()
+        } ?? NSNull()
+        let canonical = try JSONSerialization.data(withJSONObject: root, options: [.sortedKeys])
+        return SHA256.hash(data: canonical).map { String(format: "%02x", $0) }.joined()
+    }
+
+    @discardableResult
+    private func pruneAutosaveHistory(
+        for sceneID: UUID,
+        validated history: [SceneAutosaveHistoryEntry]? = nil
+    ) throws -> Int {
+        let history = try history ?? validatedAutosaveHistory(for: sceneID)
+        var retainedFingerprints = Set<String>()
+        var retainedIDs = Set<UUID>()
+        for entry in history where retainedFingerprints.count < 3 {
+            if retainedFingerprints.insert(entry.fingerprint).inserted {
+                retainedIDs.insert(entry.revision.id)
+            }
+        }
+        let discarded = history.filter { !retainedIDs.contains($0.revision.id) }
+        guard !discarded.isEmpty else { return 0 }
+        let directory = autosaveDirectory(for: sceneID)
+        let parent = directory.deletingLastPathComponent()
+        let token = UUID().uuidString.lowercased()
+        let staging = parent.appendingPathComponent(".\(sceneID.uuidString.lowercased()).prune-\(token)")
+        let rollback = parent.appendingPathComponent(".\(sceneID.uuidString.lowercased()).rollback-\(token)")
+        let retained = history.filter { retainedIDs.contains($0.revision.id) }
+        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false)
+        do {
+            for entry in retained {
+                let revision = entry.revision
+                for name in [
+                    "\(revision.id.uuidString.lowercased()).json",
+                    revision.thumbnailFileName,
+                    revision.generatedEnvironmentFileName,
+                ].compactMap({ $0 }) {
+                    try FileManager.default.copyItem(
+                        at: directory.appendingPathComponent(name),
+                        to: staging.appendingPathComponent(name)
+                    )
+                }
+            }
+            let staged = try validatedAutosaveHistory(at: staging, expectedSceneID: sceneID)
+            guard Set(staged.map(\.revision.id)) == retainedIDs else {
+                throw SceneLibraryError.invalidDocument(
+                    "La poda de recuperación no conserva las revisiones previstas."
+                )
+            }
+            try FileManager.default.moveItem(at: directory, to: rollback)
+            do {
+                try FileManager.default.moveItem(at: staging, to: directory)
+                _ = try validatedAutosaveHistory(for: sceneID)
+            } catch {
+                if FileManager.default.fileExists(atPath: directory.path) {
+                    try? FileManager.default.moveItem(at: directory, to: staging)
+                }
+                try? FileManager.default.moveItem(at: rollback, to: directory)
+                throw error
+            }
+            try? FileManager.default.removeItem(at: rollback)
+        } catch {
+            if FileManager.default.fileExists(atPath: staging.path) {
+                try? FileManager.default.removeItem(at: staging)
+            }
+            if FileManager.default.fileExists(atPath: rollback.path),
+               !FileManager.default.fileExists(atPath: directory.path) {
+                try? FileManager.default.moveItem(at: rollback, to: directory)
+            }
+            throw error
+        }
+        return discarded.count
     }
 
     private func validateStrictAutosaveShape(_ data: Data) throws {

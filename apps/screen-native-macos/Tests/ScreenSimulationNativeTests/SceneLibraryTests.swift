@@ -121,6 +121,31 @@ private func sceneCapture() throws -> SavedSceneCapture {
     )
 }
 
+private func autosaveCapture(
+    durationFrames: Int? = nil,
+    currentFrame: Int = 0,
+    viewerZoom: Double = 1,
+    viewerPanX: Double = 0,
+    viewerPanY: Double = 0,
+    viewerIsFitted: Bool = true,
+    thumbnailPNG: Data = Data([1, 2, 3]),
+    animation: SceneAnimationDocument? = nil
+) throws -> SavedSceneCapture {
+    .init(
+        snapshot: .init(
+            source: .init(
+                kind: .syntheticPattern, patternRawValue: SyntheticPattern.eyeChart.rawValue,
+                assets: [], missingMedia: nil
+            ),
+            currentFrame: currentFrame, durationFrames: durationFrames,
+            viewerZoom: viewerZoom, viewerPanX: viewerPanX, viewerPanY: viewerPanY,
+            viewerIsFitted: viewerIsFitted, authoring: try sceneAuthoring(),
+            trackingSceneMethod: .fusionComposition, animation: animation ?? .init()
+        ),
+        thumbnailPNG: thumbnailPNG, generatedEnvironmentEXR: nil
+    )
+}
+
 @MainActor
 @Test func sceneTreeMovementAllocatesMonotonicOrdinalsAndSortsByName() throws {
     let root = FileManager.default.temporaryDirectory
@@ -1211,6 +1236,54 @@ private func sceneCapture() throws -> SavedSceneCapture {
     #expect(restored.id != scene.id)
     #expect(restored.snapshot == scene.snapshot)
     #expect(controller.document.scenes.contains(where: { $0.id == restored.id }))
+}
+
+@MainActor
+@Test func autosaveHistoryIgnoresViewerFrameAndThumbnailButPersistsCurrentState() throws {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("screen-autosave-viewer-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = try SceneLibraryStore(directoryURL: root)
+    let controller = SceneLibraryController(store: store)
+    let animation = SceneAnimationDocument()
+    let scene = try controller.add(capture: autosaveCapture(animation: animation))
+    let updated = try autosaveCapture(
+        currentFrame: 17, viewerZoom: 2.5, viewerPanX: -31, viewerPanY: 19,
+        viewerIsFitted: false, thumbnailPNG: Data([9, 8, 7]), animation: animation
+    )
+
+    try controller.update(scene, capture: updated)
+
+    let current = try #require(controller.scene(id: scene.id))
+    #expect(current.snapshot == updated.snapshot)
+    #expect(try Data(contentsOf: store.thumbnailURL(for: current)) == Data([9, 8, 7]))
+    #expect(try store.autosaves(for: scene.id).count == 1)
+}
+
+@MainActor
+@Test func autosaveHistoryKeepsNewestThreeDistinctStatesAndNewestOccurrence() throws {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("screen-autosave-retention-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = try SceneLibraryStore(directoryURL: root)
+    let controller = SceneLibraryController(store: store)
+    let animation = SceneAnimationDocument()
+    let scene = try controller.add(capture: autosaveCapture(animation: animation))
+
+    for duration in [10, 20, 30, 10] {
+        try controller.update(
+            scene, capture: autosaveCapture(durationFrames: duration, animation: animation)
+        )
+    }
+
+    let revisions = try store.autosaves(for: scene.id)
+    #expect(revisions.map(\.snapshot.durationFrames) == [10, 30, 20])
+    #expect(Set(revisions.map(\.id)).count == 3)
+    let files = try FileManager.default.contentsOfDirectory(
+        at: store.autosaveDirectory(for: scene.id),
+        includingPropertiesForKeys: nil
+    )
+    #expect(files.count == 6)
 }
 
 @Test func sceneLibraryPreservesMissingMediaTimingAndInterpretationContext() throws {

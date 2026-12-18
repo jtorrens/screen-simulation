@@ -884,7 +884,7 @@
     },
     {
       "id": "persistence.workstation-current-contract",
-      "scope": "current workstation document presence and strict Global Library decoding; no portable or external producer document changes",
+      "scope": "current workstation document presence, strict Global Library decoding and bounded semantic Scene recovery; no portable or external producer document changes",
       "owner": {
         "path": "Docs/architecture/project_and_change_policy.md",
         "anchor": "Workstation Saved Scene authority"
@@ -895,7 +895,10 @@
         "apps/screen-native-macos/Sources/ScreenSimulationNative/GlobalLibraryShape.swift",
         "apps/screen-native-macos/Sources/ScreenSimulationNative/SceneLibrary.swift",
         "apps/screen-native-macos/Sources/ScreenSimulationNative/RenderQueueStore.swift",
+        "apps/screen-native-macos/Tests/ScreenSimulationNativeTests/SceneLibraryTests.swift",
         "apps/screen-native-macos/Tests/ScreenSimulationNativeTests/WorkstationPersistenceTests.swift",
+        "scripts/prune_scene_autosaves_v29.py",
+        "scripts/test_prune_scene_autosaves_v29.py",
         "scripts/check_workstation_contract_docs.py",
         "scripts/test_workstation_contract_docs.py",
         "scripts/check_architecture.py"
